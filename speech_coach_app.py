@@ -43,8 +43,9 @@ FA_FILLERS = {
 FA_FILLER_PHRASES = ["در واقع", "عرض کنم", "به اصطلاح", "یه جورایی", "همون طور که"]
 ALL_FILLERS = EN_FILLERS | FA_FILLERS
 
-MODEL_NAME = os.environ.get("WHISPER_MODEL", "small")
-print(f"Loading high-accuracy multilingual Whisper model ({MODEL_NAME})... (one-time download, cached afterward)")
+LOCAL_MODEL_DIR = BASE_DIR / "models" / "small"
+MODEL_NAME = os.environ.get("WHISPER_MODEL", str(LOCAL_MODEL_DIR) if LOCAL_MODEL_DIR.exists() else "small")
+print(f"Loading high-accuracy multilingual Whisper model ({MODEL_NAME})...")
 WHISPER_MODEL = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
 print("Whisper model ready!")
 
