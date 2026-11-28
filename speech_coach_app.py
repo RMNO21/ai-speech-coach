@@ -7,9 +7,12 @@ AI Speech Coach — Hybrid Persian & English Presentation Speech Analytics
 - Actionable Coaching Feedback: Specific Persian/English advice on speed (WPM), pauses, fillers, & pitch variety
 """
 
+import datetime
 import json
 import os
 import re
+import shutil
+import uuid
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
@@ -30,6 +33,11 @@ from faster_whisper import WhisperModel
 
 BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 ASSETS_DIR = BASE_DIR / "assets"
+HISTORY_DIR = Path(__file__).resolve().parent / "history"
+HISTORY_AUDIO_DIR = HISTORY_DIR / "audio"
+HISTORY_FILE = HISTORY_DIR / "records.json"
+HISTORY_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+PENDING_SESSIONS = {}
 
 EN_FILLERS = {"um", "uh", "like", "basically", "actually", "literally", "right", "so", "well"}
 EN_FILLER_PHRASES = ["you know", "i mean", "kind of", "sort of"]
@@ -250,6 +258,20 @@ def build_coaching_tips(overall_wpm, filler_count, filler_counts, long_pauses, p
     return tips
 
 
+def load_history():
+    if HISTORY_FILE.exists():
+        try:
+            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    return []
+
+
+def save_history_list(records):
+    HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+    HISTORY_FILE.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def run_analysis(wav_path: Path, filename: str, language: str = "fa"):
     y, sr = load_wav_mono(wav_path)
     duration = float(len(y) / sr)
@@ -401,8 +423,20 @@ APP_HTML = """<!DOCTYPE html>
   .live-panel canvas { flex: 1; height: 64px; background: #1E293B; border-radius: 8px; }
   .mic-level { font-size: 13px; color: #34D399; font-weight: 700; min-width: 170px; text-align: right; }
   .live-nudge { font-size: 14px; font-weight: 700; color: #FDE047; background: #1E293B; padding: 8px 14px; border-radius: 8px; text-align: right; direction: rtl; }
-  .preview-panel { background: #fff; padding: 14px 20px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 14px; display: none; align-items: center; gap: 16px; border-left: 4px solid #10B981; }
-  .preview-panel audio { flex: 1; height: 36px; }
+  .preview-panel { background: #fff; padding: 14px 20px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 14px; display: none; align-items: center; gap: 14px; border-left: 4px solid #10B981; flex-wrap: wrap; }
+  .preview-panel audio { flex: 1; height: 36px; min-width: 240px; }
+  button.save-btn { background: #059669; }
+  button.save-btn:hover { background: #047857; }
+  button.del-btn { background: #DC2626; padding: 6px 12px; font-size: 12px; }
+  button.del-btn:hover { background: #B91C1C; }
+  button.load-btn { background: #2563EB; padding: 6px 12px; font-size: 12px; }
+  .history-section { margin-top: 22px; background: #fff; padding: 20px 22px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .history-section h2 { margin: 0 0 14px; font-size: 16px; border-bottom: 1px solid #E2E8F0; padding-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .hist-item { border: 1px solid #E2E8F0; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; background: #F8FAFC; }
+  .hist-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+  .hist-meta { font-size: 13px; color: #334155; }
+  .hist-actions { display: flex; gap: 8px; align-items: center; }
+  .hist-item audio { width: 100%; height: 34px; }
   .progress-wrap { background: #fff; padding: 14px 20px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 14px; display: none; }
   .progress-bar-bg { width: 100%; height: 10px; background: #E2E8F0; border-radius: 999px; overflow: hidden; margin-top: 8px; }
   .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #2563EB, #0EA5E9); transition: width 0.35s ease; }
@@ -456,6 +490,7 @@ APP_HTML = """<!DOCTYPE html>
   <div class="preview-panel" id="previewPanel">
     <div style="font-size:13px;font-weight:700;color:#065F46;" id="previewInfo">Recorded audio saved!</div>
     <audio controls id="previewAudio"></audio>
+    <button class="save-btn" id="saveBtn" onclick="saveCurrentToHistory()" style="display:none;">Save to History</button>
   </div>
 
   <div class="progress-wrap" id="progressWrap">
@@ -488,11 +523,90 @@ APP_HTML = """<!DOCTYPE html>
       </div>
     </div>
   </div>
+
+  <div class="history-section">
+    <h2><span>Saved Practice History (Persistent)</span><span id="histCount" style="font-size:12px;color:#64748B;">0 saved</span></h2>
+    <div id="historyList"><i style="color:#64748B;font-size:13px;">No saved sessions yet.</i></div>
+  </div>
 </div>
 
 <script>
 let mediaRecorder = null, chunks = [], audioCtx = null, animId = null, recInterval = null, recSeconds = 0;
-let silenceMs = 0, lastFrameTime = 0, liveSpeechActive = false;
+let silenceMs = 0, lastFrameTime = 0, liveSpeechActive = false, currentSessionId = null;
+
+window.addEventListener("DOMContentLoaded", loadHistoryList);
+
+async function loadHistoryList() {
+  const res = await fetch("/history");
+  const list = await res.json();
+  document.getElementById("histCount").textContent = list.length + " saved";
+  const box = document.getElementById("historyList");
+  if (!list.length) {
+    box.innerHTML = '<i style="color:#64748B;font-size:13px;">No saved sessions yet.</i>';
+    return;
+  }
+  box.innerHTML = list.map(item => `
+    <div class="hist-item">
+      <div class="hist-top">
+        <div>
+          <strong style="font-size:14px;color:#0F172A;">${item.audio_file}</strong>
+          <span style="font-size:12px;color:#64748B;margin-left:8px;">${item.saved_at} • ${item.detected_language.toUpperCase()} • ${item.duration_sec}s</span>
+          <div class="hist-meta" style="margin-top:4px;">
+            Score: <b>${item.scores.overall}/100</b> &nbsp;|&nbsp;
+            Pace: <b>${item.overall_wpm} WPM</b> &nbsp;|&nbsp;
+            Fillers: <b>${item.filler_count}</b> &nbsp;|&nbsp;
+            Pitch: <b>${item.pitch_mean_hz} ± ${item.pitch_std_hz} Hz</b> &nbsp;|&nbsp;
+            Long Pauses: <b>${item.long_pauses.length}</b>
+          </div>
+        </div>
+        <div class="hist-actions">
+          <button class="load-btn" onclick="loadSavedReport('${item.id}')">Load Report</button>
+          <button class="del-btn" onclick="deleteHistoryItem('${item.id}')">Delete</button>
+        </div>
+      </div>
+      <audio controls preload="none" src="/history/audio/${item.id}.wav"></audio>
+    </div>
+  `).join("");
+}
+
+async function saveCurrentToHistory() {
+  if (!currentSessionId) return;
+  const btn = document.getElementById("saveBtn");
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  const res = await fetch("/history/save", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: currentSessionId }),
+  });
+  const data = await res.json();
+  if (data.ok) {
+    btn.textContent = "Saved!";
+    await loadHistoryList();
+  } else {
+    btn.disabled = false;
+    btn.textContent = "Save to History";
+    alert("Save failed: " + (data.error || "Unknown error"));
+  }
+}
+
+async function loadSavedReport(id) {
+  const res = await fetch("/history");
+  const list = await res.json();
+  const item = list.find(x => x.id === id);
+  if (!item) return;
+  document.getElementById("previewPanel").style.display = "flex";
+  document.getElementById("previewInfo").textContent = "Loaded from History: " + item.audio_file + " (" + item.saved_at + ")";
+  document.getElementById("previewAudio").src = "/history/audio/" + item.id + ".wav";
+  document.getElementById("saveBtn").style.display = "none";
+  renderResults(item);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+async function deleteHistoryItem(id) {
+  await fetch("/history/" + id, { method: "DELETE" });
+  await loadHistoryList();
+}
 
 function showProgress(pct, msg) {
   document.getElementById("progressWrap").style.display = "block";
@@ -510,6 +624,13 @@ async function analyzeFormData(fd, label) {
     clearTimeout(timer1); clearTimeout(timer2);
     if (!res.ok) throw new Error("Server error: " + res.status);
     const data = await res.json();
+    currentSessionId = data.session_id || null;
+    const saveBtn = document.getElementById("saveBtn");
+    if (currentSessionId) {
+      saveBtn.style.display = "inline-block";
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save to History";
+    }
     showProgress(100, "Complete! (" + data.engine_used + ") — " + data.duration_sec + "s, " + data.total_words + " words");
     renderResults(data);
   } catch (err) {
@@ -720,6 +841,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
             self.wfile.write(APP_HTML.encode("utf-8"))
+        elif self.path == "/history":
+            self._json(load_history())
+        elif self.path.startswith("/history/audio/"):
+            fname = Path(self.path).name
+            audio_p = HISTORY_AUDIO_DIR / fname
+            if audio_p.exists() and audio_p.suffix == ".wav":
+                data = audio_p.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self.send_error(404)
+        else:
+            self.send_error(404)
+
+    def do_DELETE(self):
+        if self.path.startswith("/history/"):
+            rec_id = self.path.split("/history/", 1)[1].strip("/")
+            records = load_history()
+            new_records = [r for r in records if r.get("id") != rec_id]
+            save_history_list(new_records)
+            audio_p = HISTORY_AUDIO_DIR / f"{rec_id}.wav"
+            audio_p.unlink(missing_ok=True)
+            self._json({"ok": True})
         else:
             self.send_error(404)
 
@@ -743,10 +891,31 @@ class Handler(BaseHTTPRequestHandler):
                 ext = Path(fname).suffix or ".webm"
                 wav_p = convert_to_16k_wav(file_bytes, ext)
                 res = run_analysis(wav_p, fname, language=lang)
-                wav_p.unlink(missing_ok=True)
+                sid = uuid.uuid4().hex[:12]
+                PENDING_SESSIONS[sid] = {"wav": wav_p, "result": res}
+                res["session_id"] = sid
                 self._json(res)
             else:
                 self.send_error(400)
+        elif self.path == "/history/save":
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            sid = body.get("session_id")
+            if sid not in PENDING_SESSIONS:
+                self._json({"ok": False, "error": "Session expired"})
+                return
+            entry = PENDING_SESSIONS.pop(sid)
+            wav_p = entry["wav"]
+            res = dict(entry["result"])
+            res["id"] = sid
+            res["saved_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+            dest_wav = HISTORY_AUDIO_DIR / f"{sid}.wav"
+            if wav_p.exists():
+                shutil.move(str(wav_p), str(dest_wav))
+            records = load_history()
+            records.insert(0, res)
+            save_history_list(records)
+            self._json({"ok": True, "id": sid})
         else:
             self.send_error(404)
 
