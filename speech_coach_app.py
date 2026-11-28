@@ -78,19 +78,23 @@ FA_WEAK_PHONETIC = {normalize_fa_phonetic(w) for w in FA_WEAK_WORDS}
 LOCAL_MODEL_DIR = BASE_DIR / "models" / "small"
 MODEL_NAME = os.environ.get("WHISPER_MODEL", str(LOCAL_MODEL_DIR) if LOCAL_MODEL_DIR.exists() else "small")
 print(f"Loading high-accuracy multilingual Whisper model ({MODEL_NAME})...")
-WHISPER_MODEL = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
+WHISPER_MODEL = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8", cpu_threads=4)
 print("Whisper model ready!")
 
 
 def convert_to_16k_wav(input_bytes: bytes, ext: str = ".wav") -> Path:
-    """Convert uploaded/recorded audio bytes to 16kHz mono PCM WAV via ffmpeg."""
+    """Convert uploaded/recorded audio bytes to clean, denoised 16kHz mono PCM WAV via ffmpeg."""
     tmp_in = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
     tmp_in.write(input_bytes)
     tmp_in.close()
     tmp_wav = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
     tmp_wav.close()
     subprocess.run(
-        ["ffmpeg", "-y", "-i", tmp_in.name, "-ac", "1", "-ar", "16000", "-f", "wav", tmp_wav.name],
+        [
+            "ffmpeg", "-y", "-i", tmp_in.name,
+            "-af", "highpass=f=80,lowpass=f=7600,afftdn=nf=-25,loudnorm",
+            "-ac", "1", "-ar", "16000", "-f", "wav", tmp_wav.name,
+        ],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -112,6 +116,26 @@ def clean_token(tok: str) -> str:
     return re.sub(r"[^\w'\u0600-\u06FF]", "", tok.strip().lower()).replace("\u200c", "")
 
 
+FA_HOMOPHONE_FIXES = {
+    "هرف": "حرف", "حستیم": "هستیم", "تسمیم": "تصمیم", "تین": "تعیین",
+    "اوستاد": "استاد", "ازیز": "عزیز", "عبزار": "ابزار", "صورات": "سرعت",
+    "سورات": "سرعت", "مهمیست": "مهمی است", "درواقه": "در واقع",
+    "میخایم": "می‌خواهیم", "می‌خایم": "می‌خواهیم", "میخوام": "می‌خواهم",
+    "میتونستم": "می‌تونستم", "میتونم": "می‌تونم", "تسکنیم": "تست کنیم",
+    "بگیدیم": "بگیریم", "مناشاوم": "منافع", "کترین": "کمترین",
+}
+
+
+def fix_persian_word(raw_word: str, clean: str) -> str:
+    """Apply fast dictionary correction for common Whisper small Persian phonetic typos."""
+    if clean in FA_HOMOPHONE_FIXES:
+        punct = ""
+        if raw_word and raw_word[-1] in ".,،؟!؛":
+            punct = raw_word[-1]
+        return FA_HOMOPHONE_FIXES[clean] + punct
+    return raw_word
+
+
 def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
     y, sr = load_wav_mono(wav_path)
     duration = float(len(y) / sr)
@@ -122,7 +146,8 @@ def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
         y,
         language=lang_arg,
         initial_prompt=prompt_arg,
-        beam_size=5,
+        beam_size=2,
+        temperature=0.0,
         condition_on_previous_text=True,
         word_timestamps=True,
         vad_filter=True,
@@ -137,11 +162,12 @@ def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
                 clean = clean_token(w.word)
                 if not clean:
                     continue
+                fixed_word = fix_persian_word(w.word.strip(), clean) if detected_lang == "fa" else w.word.strip()
                 phon = normalize_fa_phonetic(clean)
                 is_filler = (clean in EN_FILLER_SET) or (phon in FA_FILLER_PHONETIC)
                 is_weak = (clean in EN_WEAK_WORDS) or (phon in FA_WEAK_PHONETIC)
                 words.append({
-                    "word": w.word.strip(),
+                    "word": fixed_word,
                     "clean": clean,
                     "phon": phon,
                     "start": round(float(w.start), 2),
