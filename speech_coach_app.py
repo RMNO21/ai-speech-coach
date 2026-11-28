@@ -228,8 +228,7 @@ APP_HTML = """<!DOCTYPE html>
     <input type="file" id="audioFile" accept="audio/*">
     <button onclick="uploadAndAnalyze()">Analyze Uploaded Audio</button>
     <button class="rec" id="recBtn" onclick="toggleRecord()">Record Microphone</button>
-    <button class="sec" onclick="analyzeSample()">Analyze Reference Presentation</button>
-    <span class="status" id="status">Ready — upload, record, or select reference presentation</span>
+    <span class="status" id="status">Ready — upload an audio file or record microphone</span>
   </div>
 
   <div id="resultsArea" style="display:none;">
@@ -256,12 +255,6 @@ APP_HTML = """<!DOCTYPE html>
 <script>
 const FILLERS = new Set(["um","uh","like","basically","actually","literally","right","so","well"]);
 let mediaRecorder = null, chunks = [];
-
-async function analyzeSample() {
-  setStatus("Running Whisper + Acoustic analysis on reference presentation...");
-  const res = await fetch("/analyze_sample", { method: "POST" });
-  renderResults(await res.json());
-}
 
 async function uploadAndAnalyze() {
   const f = document.getElementById("audioFile").files[0];
@@ -371,10 +364,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path == "/analyze_sample":
-            res = run_analysis(ASSETS_DIR / "sample_rehearsal.wav", "sample_rehearsal.wav")
-            self._json(res)
-        elif self.path == "/analyze_upload":
+        if self.path == "/analyze_upload":
             ctype = self.headers.get("Content-Type", "")
             length = int(self.headers.get("Content-Length", "0"))
             raw_body = self.rfile.read(length)
