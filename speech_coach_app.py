@@ -35,13 +35,45 @@ ASSETS_DIR = BASE_DIR / "assets"
 
 EN_FILLERS = {"um", "uh", "like", "basically", "actually", "literally", "right", "so", "well"}
 EN_FILLER_PHRASES = ["you know", "i mean", "kind of", "sort of"]
+EN_WEAK_WORDS = {"thing", "things", "stuff", "very", "really", "nice", "good", "bad"}
 
 FA_FILLERS = {
-    "خب", "یعنی", "مثلاً", "مثلا", "اصلاً", "اصلا", "واقعاً", "واقعا",
-    "چیزه", "ببینید", "آره", "حالا", "خلاصه", "تقریباً", "تقریبا",
+    "خب", "خوب", "یعنی", "مثلاً", "مثلا", "اصلاً", "اصلا", "واقعاً", "واقعا",
+    "چیزه", "ببینید", "ببین", "آره", "حالا", "خلاصه", "تقریباً", "تقریبا",
+    "اینا", "اونوقت", "بعدش", "البته", "میدونید", "می‌دونید",
 }
-FA_FILLER_PHRASES = ["در واقع", "عرض کنم", "به اصطلاح", "یه جورایی", "همون طور که"]
-ALL_FILLERS = EN_FILLERS | FA_FILLERS
+FA_FILLER_PHRASES = [
+    "در واقع", "عرض کنم", "به اصطلاح", "یه جورایی", "به هر حال",
+    "به نوعی", "میشه گفت", "می‌شه گفت", "به قول معروف", "در کل",
+]
+FA_WEAK_WORDS = {"چیز", "چیزا", "خیلی", "کلی", "قشنگ", "جالب", "خفن", "عالی", "یهو"}
+
+FA_INITIAL_PROMPT = (
+    "ارائه مطالب علمی و فنی. سلام خدمت استاد و دانشجویان عزیز. "
+    "در این ارائه به بررسی موضوع، روش‌شناسی، پیاده‌سازی، نتایج آزمایشی و جمع‌بندی می‌پردازیم."
+)
+
+
+def normalize_fa_phonetic(text: str) -> str:
+    """Normalize Persian homophone letters & diacritics for robust filler/weak-word matching."""
+    t = re.sub(r"[\u064B-\u065F\u0670\u200c]", "", text.strip().lower())
+    t = re.sub(r"[^\w\u0600-\u06FF\s]", "", t)
+    trans = str.maketrans({
+        "ح": "ه", "ة": "ه",
+        "ص": "س", "ث": "س",
+        "ذ": "ز", "ض": "ز", "ظ": "ز",
+        "ط": "ت",
+        "غ": "ق",
+        "آ": "ا", "أ": "ا", "إ": "ا",
+        "ي": "ی", "ك": "ک",
+    })
+    return t.translate(trans)
+
+
+EN_FILLER_SET = {w.lower() for w in EN_FILLERS}
+FA_FILLER_PHONETIC = {normalize_fa_phonetic(w) for w in FA_FILLERS}
+FA_PHRASE_PHONETIC = {normalize_fa_phonetic(p) for p in FA_FILLER_PHRASES}
+FA_WEAK_PHONETIC = {normalize_fa_phonetic(w) for w in FA_WEAK_WORDS}
 
 LOCAL_MODEL_DIR = BASE_DIR / "models" / "small"
 MODEL_NAME = os.environ.get("WHISPER_MODEL", str(LOCAL_MODEL_DIR) if LOCAL_MODEL_DIR.exists() else "small")
@@ -85,11 +117,16 @@ def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
     duration = float(len(y) / sr)
 
     lang_arg = None if language in ("auto", "", None) else language
+    prompt_arg = FA_INITIAL_PROMPT if lang_arg == "fa" else None
     segments, info = WHISPER_MODEL.transcribe(
         y,
         language=lang_arg,
+        initial_prompt=prompt_arg,
+        beam_size=5,
+        condition_on_previous_text=True,
         word_timestamps=True,
         vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 400},
     )
     detected_lang = getattr(info, "language", lang_arg or "unknown")
 
@@ -100,13 +137,17 @@ def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
                 clean = clean_token(w.word)
                 if not clean:
                     continue
-                is_filler = clean in ALL_FILLERS
+                phon = normalize_fa_phonetic(clean)
+                is_filler = (clean in EN_FILLER_SET) or (phon in FA_FILLER_PHONETIC)
+                is_weak = (clean in EN_WEAK_WORDS) or (phon in FA_WEAK_PHONETIC)
                 words.append({
                     "word": w.word.strip(),
                     "clean": clean,
+                    "phon": phon,
                     "start": round(float(w.start), 2),
                     "end": round(float(w.end), 2),
                     "is_filler": is_filler,
+                    "is_weak": is_weak,
                 })
 
     total_words = len(words)
@@ -122,18 +163,21 @@ def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
             wpm_timeline.append({"t": round((t + t_end) / 2, 1), "wpm": round((cnt / (t_end - t)) * 60, 1)})
         t += 2.0
 
-    # Filler words & phrases
+    # Filler words & phrases (with phonetic matching for Persian)
     detected_fillers = []
-    all_phrases = EN_FILLER_PHRASES + FA_FILLER_PHRASES
+    detected_weak = {}
     for i, w in enumerate(words):
         if w["is_filler"]:
             detected_fillers.append({"filler": w["clean"], "time": w["start"]})
+        if w["is_weak"]:
+            detected_weak[w["clean"]] = detected_weak.get(w["clean"], 0) + 1
         if i + 1 < len(words):
-            bg = f"{w['clean']} {words[i+1]['clean']}"
-            if bg in all_phrases:
+            bg_clean = f"{w['clean']} {words[i+1]['clean']}"
+            bg_phon = f"{w['phon']} {words[i+1]['phon']}"
+            if bg_clean in EN_FILLER_PHRASES or bg_phon in FA_PHRASE_PHONETIC:
                 words[i]["is_filler"] = True
                 words[i + 1]["is_filler"] = True
-                detected_fillers.append({"filler": bg, "time": w["start"]})
+                detected_fillers.append({"filler": bg_clean, "time": w["start"]})
 
     filler_counts = {}
     for f in detected_fillers:
@@ -198,6 +242,7 @@ def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
         "filler_count": len(detected_fillers),
         "filler_rate_per_min": round(filler_rate, 1),
         "filler_counts": filler_counts,
+        "weak_words": detected_weak,
         "silence_ratio_pct": silence_ratio,
         "long_pauses": long_pauses,
         "pitch_mean_hz": pitch_mean,
@@ -254,6 +299,7 @@ APP_HTML = """<!DOCTYPE html>
   .card h2 { margin: 0 0 12px; font-size: 15px; border-bottom: 1px solid #E2E8F0; padding-bottom: 8px; display: flex; justify-content: space-between; }
   .transcript { line-height: 1.9; font-size: 15px; color: #334155; }
   .filler { background: #FEE2E2; color: #B91C1C; font-weight: 700; padding: 1px 6px; border-radius: 5px; border: 1px solid #FCA5A5; }
+  .weak { background: #FEF3C7; color: #92400E; font-weight: 600; padding: 1px 6px; border-radius: 5px; border: 1px solid #FDE68A; }
   canvas#wpmCanvas { width: 100%; height: 250px; }
 </style>
 </head>
@@ -457,7 +503,11 @@ function renderResults(d) {
   document.getElementById("kPauses").textContent = d.long_pauses.length + " long pause(s) >= 1.2s";
   document.getElementById("wordCountBadge").textContent = d.total_words + " words • " + d.duration_sec + "s";
 
-  const html = d.words.map(w => w.is_filler ? `<span class="filler">${w.word}</span>` : w.word).join(" ");
+  const html = d.words.map(w => {
+    if (w.is_filler) return `<span class="filler" title="Filler word">${w.word}</span>`;
+    if (w.is_weak) return `<span class="weak" title="Simple/weak word">${w.word}</span>`;
+    return w.word;
+  }).join(" ");
   document.getElementById("transcriptBox").innerHTML = html || "<i>No speech detected in audio.</i>";
   drawChart(d.wpm_timeline);
 }
