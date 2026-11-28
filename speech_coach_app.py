@@ -191,35 +191,62 @@ def transcribe_whisper(y: np.ndarray, language: str):
     return words, detected_lang
 
 
-def build_coaching_tips(overall_wpm, filler_count, filler_counts, long_pauses, pitch_std, total_words):
-    """Generate concrete, actionable coaching feedback in Persian."""
-    tips = []
-    if total_words == 0:
-        return ["صدایی شناسایی نشد؛ مطمئن شوید میکروفون فعال است و نزدیک‌تر صحبت کنید."]
+def build_coaching_tips(overall_wpm, filler_count, filler_counts, long_pauses, pitch_std, total_words, language="fa"):
+    """Generate formal, emoji-free coaching feedback in the selected language (fa or en)."""
+    if language == "en":
+        if total_words == 0:
+            return ["No speech detected. Verify microphone input and audio levels."]
+        tips = []
+        if overall_wpm < 115:
+            tips.append(f"Speaking rate is below target ({overall_wpm} WPM). Increase pacing toward the 120-160 WPM academic range.")
+        elif overall_wpm > 165:
+            tips.append(f"Speaking rate exceeds target ({overall_wpm} WPM). Reduce pacing to improve audience comprehension.")
+        else:
+            tips.append(f"Speaking rate is within the standard academic range ({overall_wpm} WPM).")
 
+        if len(long_pauses) > 0:
+            tips.append(f"{len(long_pauses)} extended pause(s) (>= 1.2s) detected. Maintain continuity and shorten transition gaps.")
+        else:
+            tips.append("Pause control is optimal; no extended hesitations detected.")
+
+        if filler_count > 0:
+            fl_str = ", ".join(f"{k} ({v})" for k, v in filler_counts.items())
+            tips.append(f"{filler_count} filler word(s) detected ({fl_str}). Replace crutch words with brief 0.5s silent pauses.")
+        else:
+            tips.append("No filler words detected.")
+
+        if pitch_std < 15:
+            tips.append(f"Vocal pitch variation is low (SD: {pitch_std} Hz). Apply tonal emphasis on key technical terms.")
+        else:
+            tips.append(f"Vocal pitch variety is within an expressive range (SD: {pitch_std} Hz).")
+        return tips
+
+    # Formal Persian feedback (no emojis)
+    if total_words == 0:
+        return ["گفتاری شناسایی نشد. ورودی میکروفون و سطح صدای فایل را بررسی کنید."]
+    tips = []
     if overall_wpm < 115:
-        tips.append(f"🐢 سرعت گفتار پایین است ({overall_wpm} WPM) — سرعت صحبت کردن را کمی بالا ببرید (بازه ایده‌آل: ۱۲۰ تا ۱۶۰).")
+        tips.append(f"سرعت گفتار پایین‌تر از حد مطلوب است ({overall_wpm} WPM). توصیه می‌شود نرخ بیان را به محدوده ۱۲۰ تا ۱۶۰ کلمه در دقیقه افزایش دهید.")
     elif overall_wpm > 165:
-        tips.append(f"⚡ سرعت گفتار بالا است ({overall_wpm} WPM) — کمی آرام‌تر و شمرده‌تر صحبت کنید تا مخاطب مطالب فنی را جذب کند.")
+        tips.append(f"سرعت گفتار بیش از حد مجاز است ({overall_wpm} WPM). توصیه می‌شود ریتم بیان را برای درک بهتر مخاطب کاهش دهید.")
     else:
-        tips.append(f"✅ سرعت گفتار عالی و در بازه استاندارد است ({overall_wpm} WPM).")
+        tips.append(f"سرعت گفتار در محدوده استاندارد آکادمیک قرار دارد ({overall_wpm} WPM).")
 
     if len(long_pauses) > 0:
-        tips.append(f"⏸️ {len(long_pauses)} مکث طولانی (بیش از ۱.۲ ثانیه) داشتید — مکث‌ها را کوتاه‌تر و پیوسته‌تر کنید.")
+        tips.append(f"تعداد {len(long_pauses)} مکث طولانی (بیش از ۱.۲ ثانیه) ثبت شد. لازم است پیوستگی بیان حفظ و زمان مکث‌ها کاهش یابد.")
     else:
-        tips.append("✅ کنترل مکث‌ها بسیار خوب است و وقفه‌های طولانی ندارید.")
+        tips.append("کنترل مکث‌ها مطلوب است و وقفه غیرعادی مشاهده نشد.")
 
     if filler_count > 0:
         fl_str = "، ".join(f"{k} ({v})" for k, v in filler_counts.items())
-        tips.append(f"🗣️ {filler_count} کلمه پرکننده ({fl_str}) استفاده شد — به جای آن‌ها نیم‌ثانیه مکث کوتاه و آگاهانه بگذارید.")
+        tips.append(f"تعداد {filler_count} واژه پرکننده ({fl_str}) شناسایی شد. جایگزینی این واژگان با مکث کوتاه ۰.۵ ثانیه‌ای توصیه می‌شود.")
     else:
-        tips.append("✅ عالی! هیچ کلمه پرکننده‌ای در صحبت شما پیدا نشد.")
+        tips.append("هیچ واژه پرکننده‌ای در گفتار شناسایی نشد.")
 
     if pitch_std < 15:
-        tips.append(f"📉 تن صدا کمی یکنواخت است (انحراف معیار: {pitch_std} Hz) — روی کلمات کلیدی تأکید و تغییر لحن بدهید.")
+        tips.append(f"تنوع زیر و بمی صدا پایین است (انحراف معیار: {pitch_std} Hz). تأکید صوتی روی مفاهیم کلیدی توصیه می‌شود.")
     else:
-        tips.append(f"✅ تنوع تن صدا خوب است (انحراف معیار: {pitch_std} Hz) و ارائه یکنواخت نیست.")
-
+        tips.append(f"تنوع لحن و فرکانس پایه صوتی در سطح مطلوب قرار دارد (انحراف معیار: {pitch_std} Hz).")
     return tips
 
 
@@ -318,7 +345,7 @@ def run_analysis(wav_path: Path, filename: str, language: str = "fa"):
     pause_score = max(50, 100 - len(long_pauses) * 12)
     overall_score = round(0.30 * pace_score + 0.30 * filler_score + 0.25 * variety_score + 0.15 * pause_score, 1)
 
-    tips = build_coaching_tips(overall_wpm, len(detected_fillers), filler_counts, long_pauses, pitch_std, total_words)
+    tips = build_coaching_tips(overall_wpm, len(detected_fillers), filler_counts, long_pauses, pitch_std, total_words, language=language)
 
     return {
         "audio_file": filename,
@@ -423,7 +450,7 @@ APP_HTML = """<!DOCTYPE html>
       <canvas id="liveWave" width="700" height="64"></canvas>
       <div class="mic-level" id="micLevel">Listening...</div>
     </div>
-    <div class="live-nudge" id="liveNudge">میکروفون آماده است — شروع به صحبت کنید...</div>
+    <div class="live-nudge" id="liveNudge">Status: Ready — Microphone Active</div>
   </div>
 
   <div class="preview-panel" id="previewPanel">
@@ -445,8 +472,8 @@ APP_HTML = """<!DOCTYPE html>
       <div class="kpi" style="border-top-color:#10B981;"><div class="lbl">Silence / Pauses</div><div class="val" id="kSilence">-</div><div class="sub" id="kPauses">-</div></div>
     </div>
 
-    <div class="coach-card">
-      <h3>توصیه‌های هوشمند مربی برای بهبود ارائه شما:</h3>
+    <div class="coach-card" id="coachCard">
+      <h3 id="coachTitle">تحلیل و توصیه‌های فنی:</h3>
       <ul id="coachTips"></ul>
     </div>
 
@@ -523,7 +550,9 @@ async function toggleRecord() {
       document.getElementById("previewPanel").style.display = "none";
       recSeconds = 0; silenceMs = 0; lastFrameTime = performance.now(); liveSpeechActive = false;
       document.getElementById("recTimer").textContent = "00:00";
-      document.getElementById("liveNudge").textContent = "میکروفون فعال است — شروع به صحبت کنید...";
+      document.getElementById("liveNudge").textContent = "Status: Ready — Awaiting Audio Input";
+      document.getElementById("liveNudge").style.direction = "ltr";
+      document.getElementById("liveNudge").style.textAlign = "left";
       recInterval = setInterval(() => {
         recSeconds++;
         const m = String(Math.floor(recSeconds / 60)).padStart(2, "0");
@@ -560,16 +589,16 @@ async function toggleRecord() {
         if (maxDev > 0.04) {
           liveSpeechActive = true;
           silenceMs = 0;
-          lvlEl.textContent = "صدا دریافت می‌شود!";
+          lvlEl.textContent = "Signal: Active";
           lvlEl.style.color = "#34D399";
-          nudgeEl.textContent = "✅ عالیه! ادامه بده (در حال دریافت شفاف صدا...)";
+          nudgeEl.textContent = "Status: Good — Receiving Audio Signal";
           nudgeEl.style.color = "#34D399";
         } else {
           if (liveSpeechActive) silenceMs += dt;
-          lvlEl.textContent = "سکوت / بدون صدا";
+          lvlEl.textContent = "Signal: Quiet";
           lvlEl.style.color = "#94A3B8";
           if (silenceMs >= 1500) {
-            nudgeEl.textContent = "⚠️ مکث طولانی (" + (silenceMs/1000).toFixed(1) + " ثانیه)! مکث رو کمتر کن و ادامه بده.";
+            nudgeEl.textContent = "Status: Warning — Extended Pause (" + (silenceMs/1000).toFixed(1) + "s)";
             nudgeEl.style.color = "#F87171";
           }
         }
@@ -622,6 +651,13 @@ function renderResults(d) {
   document.getElementById("kPauses").textContent = d.long_pauses.length + " long pause(s) >= 1.2s";
   document.getElementById("wordCountBadge").textContent = d.total_words + " words • " + d.duration_sec + "s";
 
+  const isEn = (d.detected_language || "").toLowerCase().startsWith("en");
+  const coachCard = document.getElementById("coachCard");
+  coachCard.style.direction = isEn ? "ltr" : "rtl";
+  coachCard.style.textAlign = isEn ? "left" : "right";
+  document.getElementById("coachTitle").textContent = isEn ? "Technical Evaluation & Recommendations:" : "تحلیل و توصیه‌های فنی:";
+  document.getElementById("coachTips").style.paddingRight = isEn ? "0" : "20px";
+  document.getElementById("coachTips").style.paddingLeft = isEn ? "20px" : "0";
   const tipsHtml = (d.coaching_tips || []).map(t => `<li>${t}</li>`).join("");
   document.getElementById("coachTips").innerHTML = tipsHtml;
 
