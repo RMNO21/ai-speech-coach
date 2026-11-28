@@ -1,20 +1,21 @@
-# AI Speech Coach — Offline Presentation Practice & Speech Analytics
+# AI Speech Coach — Hybrid Persian & English Presentation Analytics
 
-An open-source, **100% free, offline, and privacy-preserving** AI presentation coach built with **OpenAI Whisper (`faster-whisper`)** and **NumPy acoustic prosody analysis**.
+An open-source, **100% free** AI presentation practice and speech analytics application built by **Raman Tondro**.
 
-Developed by **Raman Tondro & Ali Padash Nik** (Group 5 — Scientific & Technical Presentation Skills, Fall 1405).
+- **Hybrid ASR Engine:** Uses **Google Speech-to-Text (`fa-IR` / `en-US`)** when online for ~95% Persian/English accuracy, with automatic fallback to **local multilingual OpenAI Whisper (`small`)** for 100% offline use.
+- **Acoustic Signal Processing (`NumPy` + `FFmpeg`):** Denoises microphone input, extracts speaking rate (`WPM`) timelines, pitch (`F0`) vocal variety, filler/weak words, and extended pauses (`>= 1.2s`).
 
 ![AI Speech Coach Interface](assets/live_app_shot.png)
 
 ## Why We Built This
-Commercial tools like **Microsoft Speaker Coach**, **Yoodli**, and **Speakeroo** either require paid plans for regular use, cap free sessions (e.g., 5 lifetime sessions on Yoodli or ~10 min/day on Speakeroo), do not save recordings locally, or lack Persian/multilingual & offline support.
+Commercial tools like **Microsoft Speaker Coach**, **Yoodli**, and **Speakeroo** either require paid plans for regular use, cap free sessions (e.g., 5 lifetime sessions on Yoodli or ~10 min/day on Speakeroo), do not save recordings locally, or lack Persian support.
 
 ## Key Features
-- **Speaking Rate (WPM) Timeline:** Detects nervousness spikes (>170 WPM) against the 120–160 WPM academic target.
-- **Filler Word Detection:** Highlights crutch words (*um, uh, like, basically, you know, so*) directly in the transcript.
-- **Pitch Variety (F0) & Silence Ratio:** Uses autocorrelation pitch tracking and detects awkward long pauses (>= 1.2s).
-- **100% Offline & Private:** Audio never leaves your laptop.
-- **Multilingual Ready:** Switch Whisper from `tiny.en` to `small` / `medium` for Persian & 99 languages.
+- **Live Microphone Coaching:** Real-time audio waveform visualizer, recording timer, and formal pause warnings (`Status: Warning — Extended Pause`).
+- **Auto-Zoomed Interactive WPM Chart:** Phrase-segmented speaking rate timeline with dynamic Y-axis zoom and mouse-hover inspection.
+- **Bilingual Formal Coaching (Persian & English):** Emoji-free, actionable recommendations tailored to the selected language (`fa` / `en`).
+- **Persistent Practice History:** Save sessions (`Save to History`) with direct audio playback, full report reloading (`Load Report`), and manual deletion (`Delete`) — persisted locally on disk.
+- **Persian & English Filler Detection:** Homophone-normalized Persian filler matching (`خب`, `یعنی`, `در واقع`, `مثلاً`, etc.) + English fillers (`um`, `uh`, `like`, `basically`, `you know`, etc.).
 
 ## Easy Windows Installation (1-Click)
 1. Download or clone this repository (`Code → Download ZIP` and extract).
