@@ -1,13 +1,13 @@
 """
-AI Speech Coach — Interactive Local Web Application
----------------------------------------------------
-A real, working web application for practicing presentations:
-- Upload any recorded presentation (.wav, .mp3, .ogg, .m4a) OR record directly from mic
-- Or run on the bundled sample rehearsal audio
-- Runs real OpenAI Whisper (faster-whisper) + NumPy acoustic prosody analysis
-- Returns WPM timeline, Pitch (F0) contour, Filler word detection, long pauses, and 0-100 Rubric Score.
+AI Speech Coach — Multilingual Presentation Speech Analytics
+------------------------------------------------------------
+- Real-time live microphone waveform visualizer (Web Audio API AnalyserNode) + timer
+- Audio playback preview immediately after stopping recording
+- Step-by-step progress indicator during Whisper + acoustic analysis
+- Multilingual Whisper ("small" model): supports Persian (fa), English (en), & Auto-detect
+- Detects both English and Persian filler words, WPM timeline, Pitch (F0), & long pauses
 
-Run:  .venv/bin/python speech_coach_app.py
+Run:  python speech_coach_app.py
 Open: http://127.0.0.1:8765
 """
 
@@ -30,16 +30,25 @@ from faster_whisper import WhisperModel
 
 BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 ASSETS_DIR = BASE_DIR / "assets"
-FILLER_WORDS = {"um", "uh", "like", "basically", "actually", "literally", "right", "so", "well"}
-FILLER_PHRASES = ["you know", "i mean", "kind of", "sort of"]
 
-print("Loading Whisper model (tiny.en)...")
-WHISPER_MODEL = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+EN_FILLERS = {"um", "uh", "like", "basically", "actually", "literally", "right", "so", "well"}
+EN_FILLER_PHRASES = ["you know", "i mean", "kind of", "sort of"]
+
+FA_FILLERS = {
+    "خب", "یعنی", "مثلاً", "مثلا", "اصلاً", "اصلا", "واقعاً", "واقعا",
+    "چیزه", "ببینید", "آره", "حالا", "خلاصه", "تقریباً", "تقریبا",
+}
+FA_FILLER_PHRASES = ["در واقع", "عرض کنم", "به اصطلاح", "یه جورایی", "همون طور که"]
+ALL_FILLERS = EN_FILLERS | FA_FILLERS
+
+MODEL_NAME = os.environ.get("WHISPER_MODEL", "small")
+print(f"Loading multilingual Whisper model ({MODEL_NAME})... (first run downloads ~244MB)")
+WHISPER_MODEL = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
 print("Whisper model ready!")
 
 
 def convert_to_16k_wav(input_bytes: bytes, ext: str = ".wav") -> Path:
-    """Convert uploaded audio bytes to 16kHz mono PCM WAV via ffmpeg."""
+    """Convert uploaded/recorded audio bytes to 16kHz mono PCM WAV via ffmpeg."""
     tmp_in = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
     tmp_in.write(input_bytes)
     tmp_in.close()
@@ -63,21 +72,38 @@ def load_wav_mono(path: Path):
     return y, sr
 
 
-def run_analysis(wav_path: Path, filename: str):
+def clean_token(tok: str) -> str:
+    # Keep Unicode letters (Persian/Arabic/Latin) + digits + apostrophe
+    return re.sub(r"[^\w'\u0600-\u06FF]", "", tok.strip().lower()).replace("\u200c", "")
+
+
+def run_analysis(wav_path: Path, filename: str, language: str = "auto"):
     y, sr = load_wav_mono(wav_path)
     duration = float(len(y) / sr)
 
-    segments, _ = WHISPER_MODEL.transcribe(y, word_timestamps=True)
+    lang_arg = None if language in ("auto", "", None) else language
+    segments, info = WHISPER_MODEL.transcribe(
+        y,
+        language=lang_arg,
+        word_timestamps=True,
+        vad_filter=True,
+    )
+    detected_lang = getattr(info, "language", lang_arg or "unknown")
+
     words = []
     for seg in segments:
         if seg.words:
             for w in seg.words:
-                clean = re.sub(r"[^\w']", "", w.word.strip().lower())
+                clean = clean_token(w.word)
+                if not clean:
+                    continue
+                is_filler = clean in ALL_FILLERS
                 words.append({
                     "word": w.word.strip(),
                     "clean": clean,
                     "start": round(float(w.start), 2),
                     "end": round(float(w.end), 2),
+                    "is_filler": is_filler,
                 })
 
     total_words = len(words)
@@ -93,14 +119,17 @@ def run_analysis(wav_path: Path, filename: str):
             wpm_timeline.append({"t": round((t + t_end) / 2, 1), "wpm": round((cnt / (t_end - t)) * 60, 1)})
         t += 2.0
 
-    # Fillers
+    # Filler words & phrases
     detected_fillers = []
+    all_phrases = EN_FILLER_PHRASES + FA_FILLER_PHRASES
     for i, w in enumerate(words):
-        if w["clean"] in FILLER_WORDS:
+        if w["is_filler"]:
             detected_fillers.append({"filler": w["clean"], "time": w["start"]})
         if i + 1 < len(words):
             bg = f"{w['clean']} {words[i+1]['clean']}"
-            if bg in FILLER_PHRASES:
+            if bg in all_phrases:
+                words[i]["is_filler"] = True
+                words[i + 1]["is_filler"] = True
                 detected_fillers.append({"filler": bg, "time": w["start"]})
 
     filler_counts = {}
@@ -150,15 +179,16 @@ def run_analysis(wav_path: Path, filename: str):
     pitch_mean = round(float(np.mean(voiced_f0)), 1) if len(voiced_f0) else 0.0
     pitch_std = round(float(np.std(voiced_f0)), 1) if len(voiced_f0) else 0.0
 
-    pace_score = max(0, 100 - abs(overall_wpm - 140) * 1.1)
+    pace_score = max(0, 100 - abs(overall_wpm - 140) * 1.1) if total_words > 0 else 0
     filler_rate = (len(detected_fillers) / duration) * 60 if duration > 0 else 0
     filler_score = max(0, 100 - filler_rate * 7.5)
-    variety_score = min(100, max(40, (pitch_std / 28.0) * 100))
+    variety_score = min(100, max(40, (pitch_std / 28.0) * 100)) if pitch_std > 0 else 40
     pause_score = max(50, 100 - len(long_pauses) * 12)
     overall_score = round(0.30 * pace_score + 0.30 * filler_score + 0.25 * variety_score + 0.15 * pause_score, 1)
 
     return {
         "audio_file": filename,
+        "detected_language": detected_lang,
         "duration_sec": round(duration, 2),
         "total_words": total_words,
         "overall_wpm": overall_wpm,
@@ -185,55 +215,85 @@ APP_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>AI Speech Coach — Presentation Speech Analytics</title>
+<title>AI Speech Coach — Multilingual Presentation Speech Analytics</title>
 <style>
   * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
   body { margin: 0; background: #F1F5F9; color: #0F172A; padding: 24px; }
   .wrap { max-width: 1120px; margin: 0 auto; }
   .topbar { background: #0F172A; color: #fff; padding: 20px 28px; border-radius: 14px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
-  .topbar h1 { margin: 0; font-size: 22px; }
+  .topbar h1 { margin: 0; font-size: 21px; }
   .topbar p { margin: 4px 0 0; color: #94A3B8; font-size: 13px; }
-  .controls { background: #fff; padding: 20px 24px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); display: flex; gap: 14px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; }
+  .badge { font-size: 12px; background: #1E293B; padding: 8px 14px; border-radius: 8px; color: #38BDF8; font-weight: 700; }
+  .controls { background: #fff; padding: 18px 22px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+  select, input[type=file] { font-size: 13px; padding: 8px 10px; border: 1px solid #CBD5E1; border-radius: 8px; background: #F8FAFC; }
   button { background: #2563EB; color: #fff; border: none; padding: 10px 18px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 14px; }
   button:hover { background: #1D4ED8; }
-  button.sec { background: #0EA5E9; }
   button.rec { background: #EF4444; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  input[type=file] { font-size: 13px; }
-  .status { font-size: 13px; color: #475569; font-weight: 600; margin-left: auto; }
+  button.rec.active { background: #B91C1C; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(239,68,68,0.5); } 50% { box-shadow: 0 0 0 8px rgba(239,68,68,0); } }
+  .live-panel { background: #0F172A; color: #fff; padding: 16px 22px; border-radius: 12px; margin-bottom: 14px; display: none; align-items: center; gap: 18px; }
+  .live-panel .timer { font-size: 22px; font-weight: 800; color: #F87171; min-width: 72px; font-variant-numeric: tabular-nums; }
+  .live-panel canvas { flex: 1; height: 64px; background: #1E293B; border-radius: 8px; }
+  .mic-level { font-size: 12px; color: #34D399; font-weight: 700; min-width: 135px; text-align: right; }
+  .preview-panel { background: #fff; padding: 14px 20px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 14px; display: none; align-items: center; gap: 16px; border-left: 4px solid #10B981; }
+  .preview-panel audio { flex: 1; height: 36px; }
+  .progress-wrap { background: #fff; padding: 14px 20px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); margin-bottom: 14px; display: none; }
+  .progress-bar-bg { width: 100%; height: 10px; background: #E2E8F0; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #2563EB, #0EA5E9); transition: width 0.4s ease; }
+  .status-txt { font-size: 13px; font-weight: 700; color: #1E293B; }
   .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 18px; }
   .kpi { background: #fff; padding: 16px; border-radius: 12px; border-top: 4px solid #2563EB; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
   .kpi .lbl { font-size: 11px; color: #64748B; font-weight: 700; text-transform: uppercase; }
-  .kpi .val { font-size: 24px; font-weight: 800; margin: 6px 0 2px; }
+  .kpi .val { font-size: 23px; font-weight: 800; margin: 6px 0 2px; }
   .kpi .sub { font-size: 12px; color: #475569; }
-  .grid { display: grid; grid-template-columns: 1.2fr 1fr; gap: 18px; }
+  .grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
   .card { background: #fff; padding: 18px; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
-  .card h2 { margin: 0 0 12px; font-size: 15px; border-bottom: 1px solid #E2E8F0; padding-bottom: 8px; }
-  .transcript { line-height: 1.8; font-size: 14px; color: #334155; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; border-bottom: 1px solid #E2E8F0; padding-bottom: 8px; display: flex; justify-content: space-between; }
+  .transcript { line-height: 1.9; font-size: 15px; color: #334155; }
   .filler { background: #FEE2E2; color: #B91C1C; font-weight: 700; padding: 1px 6px; border-radius: 5px; border: 1px solid #FCA5A5; }
-  canvas { width: 100%; height: 250px; }
+  canvas#wpmCanvas { width: 100%; height: 250px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="topbar">
     <div>
-      <h1>AI Speech Coach — Presentation Speech Analytics</h1>
-      <p>Group 5 (Raman Tondro &amp; Ali Padash Nik) | Local OpenAI Whisper + Acoustic Prosody Analyzer</p>
+      <h1>AI Speech Coach — Multilingual Presentation Analytics</h1>
+      <p>Group 5 (Ali Padash Nik &amp; Raman Tondro) | Whisper Multilingual + Acoustic Prosody</p>
     </div>
-    <div style="font-size:12px; background:#1E293B; padding:8px 14px; border-radius:8px; color:#38BDF8; font-weight:700;">100% Offline &amp; Private</div>
+    <div class="badge">100% Offline &bull; Persian &amp; English</div>
   </div>
 
   <div class="controls">
+    <select id="langSelect" title="Speech Language">
+      <option value="fa" selected>Persian (فارسی)</option>
+      <option value="en">English</option>
+      <option value="auto">Auto-Detect</option>
+    </select>
     <input type="file" id="audioFile" accept="audio/*">
     <button onclick="uploadAndAnalyze()">Analyze Uploaded Audio</button>
     <button class="rec" id="recBtn" onclick="toggleRecord()">Record Microphone</button>
-    <span class="status" id="status">Ready — upload an audio file or record microphone</span>
+  </div>
+
+  <div class="live-panel" id="livePanel">
+    <div class="timer" id="recTimer">00:00</div>
+    <canvas id="liveWave" width="700" height="64"></canvas>
+    <div class="mic-level" id="micLevel">Listening...</div>
+  </div>
+
+  <div class="preview-panel" id="previewPanel">
+    <div style="font-size:13px;font-weight:700;color:#065F46;" id="previewInfo">Recorded audio saved!</div>
+    <audio controls id="previewAudio"></audio>
+  </div>
+
+  <div class="progress-wrap" id="progressWrap">
+    <div class="status-txt" id="statusTxt">Processing...</div>
+    <div class="progress-bar-bg"><div class="progress-bar" id="progressBar"></div></div>
   </div>
 
   <div id="resultsArea" style="display:none;">
     <div class="kpis">
-      <div class="kpi"><div class="lbl">Delivery Score</div><div class="val" id="kScore">-</div><div class="sub">Weighted Rubric</div></div>
+      <div class="kpi"><div class="lbl">Delivery Score</div><div class="val" id="kScore">-</div><div class="sub" id="kLang">-</div></div>
       <div class="kpi"><div class="lbl">Speaking Rate</div><div class="val" id="kWpm">-</div><div class="sub">Target: 120–160 WPM</div></div>
       <div class="kpi" style="border-top-color:#EF4444;"><div class="lbl">Filler Words</div><div class="val" id="kFillers">-</div><div class="sub" id="kFillerList">-</div></div>
       <div class="kpi" style="border-top-color:#0EA5E9;"><div class="lbl">Pitch (F0)</div><div class="val" id="kPitch">-</div><div class="sub">Vocal Variety</div></div>
@@ -245,66 +305,157 @@ APP_HTML = """<!DOCTYPE html>
         <canvas id="wpmCanvas" width="580" height="250"></canvas>
       </div>
       <div class="card">
-        <h2>Annotated Transcript (Fillers Highlighted)</h2>
-        <div class="transcript" id="transcriptBox"></div>
+        <h2><span>Annotated Transcript</span><span id="wordCountBadge" style="font-size:12px;color:#64748B;"></span></h2>
+        <div class="transcript" dir="auto" id="transcriptBox"></div>
       </div>
     </div>
   </div>
 </div>
 
 <script>
-const FILLERS = new Set(["um","uh","like","basically","actually","literally","right","so","well"]);
-let mediaRecorder = null, chunks = [];
+let mediaRecorder = null, chunks = [], audioCtx = null, animId = null, recInterval = null, recSeconds = 0;
+
+function showProgress(pct, msg) {
+  document.getElementById("progressWrap").style.display = "block";
+  document.getElementById("progressBar").style.width = pct + "%";
+  document.getElementById("statusTxt").textContent = msg;
+}
+
+async function analyzeFormData(fd, label) {
+  fd.append("language", document.getElementById("langSelect").value);
+  showProgress(25, "Step 1/3: Converting audio (" + label + ") to 16kHz WAV...");
+  const timer1 = setTimeout(() => showProgress(55, "Step 2/3: Running Whisper speech recognition..."), 700);
+  const timer2 = setTimeout(() => showProgress(82, "Step 3/3: Computing WPM, Pitch (F0) & filler words..."), 1800);
+  try {
+    const res = await fetch("/analyze_upload", { method: "POST", body: fd });
+    clearTimeout(timer1); clearTimeout(timer2);
+    if (!res.ok) throw new Error("Server error: " + res.status);
+    const data = await res.json();
+    showProgress(100, "Complete! Analyzed " + data.duration_sec + "s (" + data.total_words + " words, lang: " + data.detected_language + ")");
+    renderResults(data);
+  } catch (err) {
+    clearTimeout(timer1); clearTimeout(timer2);
+    showProgress(100, "Error: " + err.message);
+  }
+}
 
 async function uploadAndAnalyze() {
   const f = document.getElementById("audioFile").files[0];
   if (!f) { alert("Please choose an audio file first."); return; }
-  setStatus("Uploading & analyzing " + f.name + "...");
+  const url = URL.createObjectURL(f);
+  document.getElementById("previewPanel").style.display = "flex";
+  document.getElementById("previewInfo").textContent = "Loaded file: " + f.name + " (" + Math.round(f.size/1024) + " KB)";
+  document.getElementById("previewAudio").src = url;
   const fd = new FormData();
   fd.append("file", f);
-  const res = await fetch("/analyze_upload", { method: "POST", body: fd });
-  renderResults(await res.json());
+  await analyzeFormData(fd, f.name);
 }
 
 async function toggleRecord() {
   const btn = document.getElementById("recBtn");
   if (!mediaRecorder || mediaRecorder.state === "inactive") {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    chunks = [];
-    mediaRecorder = new MediaRecorder(stream);
-    mediaRecorder.ondataavailable = e => chunks.push(e.data);
-    mediaRecorder.onstop = async () => {
-      const blob = new Blob(chunks, { type: "audio/webm" });
-      const fd = new FormData();
-      fd.append("file", blob, "mic_recording.webm");
-      setStatus("Analyzing your live microphone recording...");
-      const res = await fetch("/analyze_upload", { method: "POST", body: fd });
-      renderResults(await res.json());
-    };
-    mediaRecorder.start();
-    btn.textContent = "Stop & Analyze";
-    setStatus("Recording live from microphone...");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      chunks = [];
+      mediaRecorder = new MediaRecorder(stream);
+
+      // Live Web Audio API waveform visualizer
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const bufLen = analyser.frequencyBinCount;
+      const dataArr = new Uint8Array(bufLen);
+
+      document.getElementById("livePanel").style.display = "flex";
+      document.getElementById("previewPanel").style.display = "none";
+      recSeconds = 0;
+      document.getElementById("recTimer").textContent = "00:00";
+      recInterval = setInterval(() => {
+        recSeconds++;
+        const m = String(Math.floor(recSeconds / 60)).padStart(2, "0");
+        const s = String(recSeconds % 60).padStart(2, "0");
+        document.getElementById("recTimer").textContent = m + ":" + s;
+      }, 1000);
+
+      const waveCanvas = document.getElementById("liveWave");
+      const wctx = waveCanvas.getContext("2d");
+      function drawLiveWave() {
+        animId = requestAnimationFrame(drawLiveWave);
+        analyser.getByteTimeDomainData(dataArr);
+        wctx.fillStyle = "#1E293B";
+        wctx.fillRect(0, 0, waveCanvas.width, waveCanvas.height);
+        wctx.lineWidth = 2.5;
+        wctx.strokeStyle = "#38BDF8";
+        wctx.beginPath();
+        let maxDev = 0;
+        const slice = waveCanvas.width / bufLen;
+        for (let i = 0; i < bufLen; i++) {
+          const v = dataArr[i] / 128.0;
+          maxDev = Math.max(maxDev, Math.abs(v - 1.0));
+          const y = (v * waveCanvas.height) / 2;
+          if (i === 0) wctx.moveTo(0, y); else wctx.lineTo(i * slice, y);
+        }
+        wctx.stroke();
+        const lvlEl = document.getElementById("micLevel");
+        if (maxDev > 0.04) {
+          lvlEl.textContent = "Voice Detected!";
+          lvlEl.style.color = "#34D399";
+        } else {
+          lvlEl.textContent = "Mic Quiet / Silence";
+          lvlEl.style.color = "#94A3B8";
+        }
+      }
+      drawLiveWave();
+
+      mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+      mediaRecorder.onstop = async () => {
+        cancelAnimationFrame(animId);
+        clearInterval(recInterval);
+        stream.getTracks().forEach(t => t.stop());
+        if (audioCtx) audioCtx.close();
+        document.getElementById("livePanel").style.display = "none";
+
+        const blob = new Blob(chunks, { type: "audio/webm" });
+        const url = URL.createObjectURL(blob);
+        document.getElementById("previewPanel").style.display = "flex";
+        document.getElementById("previewInfo").textContent =
+          "Recorded " + recSeconds + "s (" + Math.round(blob.size / 1024) + " KB) — Saved!";
+        document.getElementById("previewAudio").src = url;
+
+        const fd = new FormData();
+        fd.append("file", blob, "mic_recording.webm");
+        await analyzeFormData(fd, "mic_recording.webm");
+      };
+
+      mediaRecorder.start(250);
+      btn.textContent = "Stop & Analyze";
+      btn.classList.add("active");
+    } catch (err) {
+      alert("Microphone access error: " + err.message);
+    }
   } else {
     mediaRecorder.stop();
     btn.textContent = "Record Microphone";
+    btn.classList.remove("active");
   }
 }
 
-function setStatus(txt) { document.getElementById("status").textContent = txt; }
-
 function renderResults(d) {
-  setStatus("Done: " + d.audio_file + " (" + d.duration_sec + "s)");
   document.getElementById("resultsArea").style.display = "block";
   document.getElementById("kScore").textContent = d.scores.overall + "/100";
+  document.getElementById("kLang").textContent = "Language: " + d.detected_language.toUpperCase();
   document.getElementById("kWpm").textContent = d.overall_wpm + " WPM";
   document.getElementById("kFillers").textContent = d.filler_count + " (" + d.filler_rate_per_min + "/m)";
   document.getElementById("kFillerList").textContent = Object.entries(d.filler_counts).map(([k,v]) => `${k}(${v})`).join(", ") || "None";
   document.getElementById("kPitch").textContent = d.pitch_mean_hz + " ± " + d.pitch_std_hz + " Hz";
   document.getElementById("kSilence").textContent = d.silence_ratio_pct + "%";
   document.getElementById("kPauses").textContent = d.long_pauses.length + " long pause(s) >= 1.2s";
+  document.getElementById("wordCountBadge").textContent = d.total_words + " words • " + d.duration_sec + "s";
 
-  const html = d.words.map(w => FILLERS.has(w.clean) ? `<span class="filler">${w.word}</span>` : w.word).join(" ");
-  document.getElementById("transcriptBox").innerHTML = html;
+  const html = d.words.map(w => w.is_filler ? `<span class="filler">${w.word}</span>` : w.word).join(" ");
+  document.getElementById("transcriptBox").innerHTML = html || "<i>No speech detected in audio.</i>";
   drawChart(d.wpm_timeline);
 }
 
@@ -317,13 +468,11 @@ function drawChart(pts) {
   const maxWpm = Math.max(220, ...pts.map(p => p.wpm)) + 20;
   const maxT = pts[pts.length - 1].t;
 
-  // Ideal band 120-160
   const y160 = pad + h * (1 - 160 / maxWpm);
   const y120 = pad + h * (1 - 120 / maxWpm);
   ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
   ctx.fillRect(pad, y160, w, y120 - y160);
 
-  // Line
   ctx.strokeStyle = "#2563EB";
   ctx.lineWidth = 3;
   ctx.beginPath();
@@ -371,16 +520,18 @@ class Handler(BaseHTTPRequestHandler):
             msg = BytesParser(policy=email_default).parsebytes(
                 f"Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
             )
-            file_bytes, fname = None, "recorded_audio.wav"
+            file_bytes, fname, lang = None, "recorded_audio.webm", "auto"
             for part in msg.iter_parts():
-                if part.get_param("name", header="content-disposition") == "file":
+                pname = part.get_param("name", header="content-disposition")
+                if pname == "file":
                     fname = part.get_filename() or fname
                     file_bytes = part.get_payload(decode=True)
-                    break
+                elif pname == "language":
+                    lang = part.get_payload(decode=True).decode("utf-8", errors="ignore").strip()
             if file_bytes:
-                ext = Path(fname).suffix or ".wav"
+                ext = Path(fname).suffix or ".webm"
                 wav_p = convert_to_16k_wav(file_bytes, ext)
-                res = run_analysis(wav_p, fname)
+                res = run_analysis(wav_p, fname, language=lang)
                 wav_p.unlink(missing_ok=True)
                 self._json(res)
             else:
@@ -389,9 +540,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def _json(self, obj):
-        body = json.dumps(obj).encode("utf-8")
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
