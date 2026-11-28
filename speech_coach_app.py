@@ -41,8 +41,8 @@ FA_FILLERS = {
 FA_FILLER_PHRASES = ["در واقع", "عرض کنم", "به اصطلاح", "یه جورایی", "همون طور که"]
 ALL_FILLERS = EN_FILLERS | FA_FILLERS
 
-MODEL_NAME = os.environ.get("WHISPER_MODEL", "small")
-print(f"Loading multilingual Whisper model ({MODEL_NAME})... (first run downloads ~244MB)")
+MODEL_NAME = os.environ.get("WHISPER_MODEL", "base")
+print(f"Loading multilingual Whisper model ({MODEL_NAME})... (first run downloads ~145MB, cached afterward)")
 WHISPER_MODEL = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
 print("Whisper model ready!")
 
