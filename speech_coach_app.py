@@ -171,14 +171,26 @@ def get_speech_segments(y: np.ndarray, sr: int, min_silence_s: float = 0.40, max
 
 
 def transcribe_google(wav_path: Path, y: np.ndarray, sr: int, language: str, duration: float):
-    """Use Google Speech Recognition (fa-IR / en-US) per natural speech phrase for accurate WPM."""
+    """Use Google Speech Recognition (fa-IR / en-US) on grouped speech phrases with retries."""
     recognizer = sr_lib.Recognizer()
     lang_code = "en-US" if language == "en" else "fa-IR"
-    segs = get_speech_segments(y, sr)
-    if not segs:
-        segs = [(0.0, duration)]
+    raw_segs = get_speech_segments(y, sr, min_silence_s=0.45, max_seg_s=12.0)
+    if not raw_segs:
+        raw_segs = [(0.0, duration)]
+
+    # Group tiny adjacent segments into ~8-14s phrase chunks so we make fewer, cleaner API calls
+    segs = []
+    cur_s, cur_e = raw_segs[0]
+    for s_t, e_t in raw_segs[1:]:
+        if (e_t - cur_s) <= 13.0:
+            cur_e = e_t
+        else:
+            segs.append((cur_s, cur_e))
+            cur_s, cur_e = s_t, e_t
+    segs.append((cur_s, cur_e))
 
     all_words = []
+    any_success = False
     for s_t, e_t in segs:
         dur = e_t - s_t
         if dur < 0.35:
@@ -188,13 +200,28 @@ def transcribe_google(wav_path: Path, y: np.ndarray, sr: int, language: str, dur
         seg_y = y[int(pad_s * sr) : int(pad_e * sr)]
         pcm = (np.clip(seg_y, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
         audio_data = sr_lib.AudioData(pcm, sr, 2)
-        try:
-            text = recognizer.recognize_google(audio_data, language=lang_code)
-        except sr_lib.UnknownValueError:
-            text = ""
+
+        text = ""
+        for attempt in range(3):
+            try:
+                text = recognizer.recognize_google(audio_data, language=lang_code)
+                any_success = True
+                break
+            except sr_lib.UnknownValueError:
+                any_success = True
+                text = ""
+                break
+            except Exception as err:
+                if attempt == 2 and not any_success:
+                    raise err
+                import time
+                time.sleep(0.4)
+
         tokens = [t for t in text.strip().split() if t]
         if tokens:
-            # Weight word durations by character length for realistic timestamps
+            # Distribute tokens across actual sub-phrases inside [s_t, e_t]
+            sub_segs = [(a, b) for (a, b) in raw_segs if a >= s_t - 0.05 and b <= e_t + 0.05]
+            speech_dur = sum(b - a for a, b in sub_segs) if sub_segs else dur
             weights = [max(2, len(t)) for t in tokens]
             total_w = sum(weights)
             cur_t = s_t
@@ -217,6 +244,8 @@ def transcribe_google(wav_path: Path, y: np.ndarray, sr: int, language: str, dur
                     "is_weak": (clean in EN_WEAK_WORDS) or (phon in FA_WEAK_PHONETIC),
                 })
 
+    if not any_success:
+        raise RuntimeError("Google ASR failed on all chunks")
     return all_words, ("fa" if language != "en" else "en")
 
 
