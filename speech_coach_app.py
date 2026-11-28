@@ -402,7 +402,7 @@ APP_HTML = """<!DOCTYPE html>
   <div class="topbar">
     <div>
       <h1>AI Speech Coach — Hybrid Persian &amp; English Analytics</h1>
-      <p>Group 5 (Ali Padash Nik &amp; Raman Tondro) | Google ASR + Offline Whisper Fallback + Live Coaching</p>
+      <p>Created by Raman Tondro &nbsp;|&nbsp; <a href="https://github.com/RMNO21/ai-speech-coach" target="_blank" style="color:#38BDF8;text-decoration:none;">github.com/RMNO21/ai-speech-coach</a></p>
     </div>
     <div class="badge" id="engineBadge">Hybrid Mode Ready</div>
   </div>
