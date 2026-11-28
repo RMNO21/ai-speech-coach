@@ -121,44 +121,101 @@ def clean_token(tok: str) -> str:
     return re.sub(r"[^\w'\u0600-\u06FF]", "", tok.strip().lower()).replace("\u200c", "")
 
 
-def transcribe_google(wav_path: Path, language: str, duration: float):
-    """Use Google Speech Recognition (fa-IR / en-US) in <=25s chunks with proportional timestamps."""
+def get_speech_segments(y: np.ndarray, sr: int, min_silence_s: float = 0.40, max_seg_s: float = 9.0):
+    """Split audio into natural speech phrases using RMS energy pauses."""
+    frame_len, hop_len = 1024, 256
+    n_frames = 1 + max(0, (len(y) - frame_len) // hop_len)
+    rms = np.array([
+        float(np.sqrt(np.mean(y[i * hop_len : i * hop_len + frame_len] ** 2)))
+        for i in range(n_frames)
+    ], dtype=np.float32)
+    times = (np.arange(n_frames) * hop_len) / sr
+    is_speech = rms >= 0.012
+
+    # Bridge short silences (< min_silence_s)
+    min_sil_frames = int((min_silence_s * sr) / hop_len)
+    sil_count = 0
+    last_speech = -1
+    for i in range(len(is_speech)):
+        if is_speech[i]:
+            if last_speech >= 0 and 0 < (i - last_speech - 1) < min_sil_frames:
+                is_speech[last_speech + 1 : i] = True
+            last_speech = i
+
+    segs = []
+    in_seg, s_t = False, 0.0
+    for i, sp in enumerate(is_speech):
+        if sp and not in_seg:
+            in_seg, s_t = True, float(times[i])
+        elif not sp and in_seg:
+            in_seg = False
+            e_t = float(times[i])
+            if e_t - s_t >= 0.35:
+                segs.append((s_t, e_t))
+    if in_seg:
+        e_t = float(len(y) / sr)
+        if e_t - s_t >= 0.35:
+            segs.append((s_t, e_t))
+
+    # Split any overly long segment (> max_seg_s) evenly
+    final_segs = []
+    for s_t, e_t in segs:
+        if e_t - s_t <= max_seg_s:
+            final_segs.append((s_t, e_t))
+        else:
+            n_parts = int(np.ceil((e_t - s_t) / max_seg_s))
+            step = (e_t - s_t) / n_parts
+            for k in range(n_parts):
+                final_segs.append((s_t + k * step, s_t + (k + 1) * step))
+    return final_segs
+
+
+def transcribe_google(wav_path: Path, y: np.ndarray, sr: int, language: str, duration: float):
+    """Use Google Speech Recognition (fa-IR / en-US) per natural speech phrase for accurate WPM."""
     recognizer = sr.Recognizer()
     lang_code = "en-US" if language == "en" else "fa-IR"
-    chunk_sec = 25.0
-    all_words = []
-    offset = 0.0
+    segs = get_speech_segments(y, sr)
+    if not segs:
+        segs = [(0.0, duration)]
 
-    with sr.AudioFile(str(wav_path)) as source:
-        while offset < duration:
-            dur = min(chunk_sec, duration - offset)
-            if dur < 0.4:
-                break
-            audio_data = recognizer.record(source, duration=dur)
-            try:
-                text = recognizer.recognize_google(audio_data, language=lang_code)
-            except sr.UnknownValueError:
-                text = ""
-            tokens = [t for t in text.strip().split() if t]
-            if tokens:
-                step = dur / len(tokens)
-                for idx, tok in enumerate(tokens):
-                    clean = clean_token(tok)
-                    if not clean:
-                        continue
-                    t_s = round(offset + idx * step, 2)
-                    t_e = round(offset + (idx + 1) * step, 2)
-                    phon = normalize_fa_phonetic(clean)
-                    all_words.append({
-                        "word": tok,
-                        "clean": clean,
-                        "phon": phon,
-                        "start": t_s,
-                        "end": t_e,
-                        "is_filler": (clean in EN_FILLER_SET) or (phon in FA_FILLER_PHONETIC),
-                        "is_weak": (clean in EN_WEAK_WORDS) or (phon in FA_WEAK_PHONETIC),
-                    })
-            offset += dur
+    all_words = []
+    for s_t, e_t in segs:
+        dur = e_t - s_t
+        if dur < 0.35:
+            continue
+        pad_s = max(0.0, s_t - 0.1)
+        pad_e = min(duration, e_t + 0.1)
+        seg_y = y[int(pad_s * sr) : int(pad_e * sr)]
+        pcm = (np.clip(seg_y, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        audio_data = sr.AudioData(pcm, sr, 2)
+        try:
+            text = recognizer.recognize_google(audio_data, language=lang_code)
+        except sr.UnknownValueError:
+            text = ""
+        tokens = [t for t in text.strip().split() if t]
+        if tokens:
+            # Weight word durations by character length for realistic timestamps
+            weights = [max(2, len(t)) for t in tokens]
+            total_w = sum(weights)
+            cur_t = s_t
+            for tok, w_len in zip(tokens, weights):
+                w_dur = dur * (w_len / total_w)
+                clean = clean_token(tok)
+                t_s = round(cur_t, 2)
+                t_e = round(cur_t + w_dur, 2)
+                cur_t += w_dur
+                if not clean:
+                    continue
+                phon = normalize_fa_phonetic(clean)
+                all_words.append({
+                    "word": tok,
+                    "clean": clean,
+                    "phon": phon,
+                    "start": t_s,
+                    "end": t_e,
+                    "is_filler": (clean in EN_FILLER_SET) or (phon in FA_FILLER_PHONETIC),
+                    "is_weak": (clean in EN_WEAK_WORDS) or (phon in FA_WEAK_PHONETIC),
+                })
 
     return all_words, ("fa" if language != "en" else "en")
 
@@ -278,7 +335,7 @@ def run_analysis(wav_path: Path, filename: str, language: str = "fa"):
 
     engine_used = "Google Speech-to-Text (High-Accuracy Online)"
     try:
-        words, detected_lang = transcribe_google(wav_path, language, duration)
+        words, detected_lang = transcribe_google(wav_path, y, sr, language, duration)
     except Exception as e:
         print(f"Google ASR unavailable ({e}), switching to Offline Whisper fallback...")
         words, detected_lang = transcribe_whisper(y, language)
@@ -513,9 +570,9 @@ APP_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="grid">
-      <div class="card">
-        <h2>Speaking Rate Timeline (WPM)</h2>
-        <canvas id="wpmCanvas" width="580" height="250"></canvas>
+      <div class="card" style="position:relative;">
+        <h2><span>Speaking Rate Timeline (WPM)</span><span id="wpmHover" style="font-size:12px;color:#2563EB;font-weight:700;">Hover chart for details</span></h2>
+        <canvas id="wpmCanvas" width="600" height="270"></canvas>
       </div>
       <div class="card">
         <h2><span>Annotated Transcript</span><span id="wordCountBadge" style="font-size:12px;color:#64748B;"></span></h2>
@@ -791,43 +848,112 @@ function renderResults(d) {
   drawChart(d.wpm_timeline);
 }
 
-function drawChart(pts) {
+let lastChartPts = [];
+
+function drawChart(pts, hoverIdx = -1) {
+  lastChartPts = pts || [];
   const c = document.getElementById("wpmCanvas");
   const ctx = c.getContext("2d");
   ctx.clearRect(0, 0, c.width, c.height);
-  if (!pts.length) return;
-  const pad = 38, w = c.width - pad * 2, h = c.height - pad * 2;
-  const maxWpm = Math.max(220, ...pts.map(p => p.wpm)) + 20;
-  const maxT = pts[pts.length - 1].t;
+  if (!pts || !pts.length) return;
 
-  const y160 = pad + h * (1 - 160 / maxWpm);
-  const y120 = pad + h * (1 - 120 / maxWpm);
-  ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
-  ctx.fillRect(pad, y160, w, y120 - y160);
+  const padL = 52, padR = 20, padT = 20, padB = 34;
+  const w = c.width - padL - padR;
+  const h = c.height - padT - padB;
 
+  const vals = pts.map(p => p.wpm);
+  const rawMin = Math.min(...vals);
+  const rawMax = Math.max(...vals);
+  // Auto-zoom Y-axis tightly around the observed data range
+  const minY = Math.max(0, Math.floor((rawMin - 18) / 10) * 10);
+  const maxY = Math.max(minY + 40, Math.ceil((rawMax + 18) / 10) * 10);
+  const ySpan = maxY - minY;
+
+  const minT = 0;
+  const maxT = Math.max(pts[pts.length - 1].t, 1);
+
+  const toX = t => padL + ((t - minT) / (maxT - minT)) * w;
+  const toY = v => padT + h * (1 - (v - minY) / ySpan);
+
+  // Horizontal gridlines & Y labels (5 ticks)
+  ctx.font = "11px sans-serif";
+  const ySteps = 5;
+  for (let i = 0; i <= ySteps; i++) {
+    const val = Math.round(minY + (ySpan * i) / ySteps);
+    const y = toY(val);
+    ctx.strokeStyle = "#E2E8F0";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + w, y); ctx.stroke();
+    ctx.fillStyle = "#475569";
+    ctx.textAlign = "right";
+    ctx.fillText(val + "", padL - 8, y + 4);
+  }
+
+  // Vertical gridlines & X time labels (5 ticks)
+  const xSteps = 5;
+  for (let i = 0; i <= xSteps; i++) {
+    const tVal = (maxT * i) / xSteps;
+    const x = toX(tVal);
+    ctx.strokeStyle = "#F1F5F9";
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + h); ctx.stroke();
+    ctx.fillStyle = "#475569";
+    ctx.textAlign = "center";
+    ctx.fillText(tVal.toFixed(0) + "s", x, c.height - 10);
+  }
+
+  // Ideal band 120-160 (clipped to [minY, maxY])
+  const bandTop = Math.max(padT, Math.min(padT + h, toY(160)));
+  const bandBot = Math.max(padT, Math.min(padT + h, toY(120)));
+  if (bandBot > bandTop) {
+    ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
+    ctx.fillRect(padL, bandTop, w, bandBot - bandTop);
+  }
+
+  // Line
   ctx.strokeStyle = "#2563EB";
-  ctx.lineWidth = 3;
+  ctx.lineWidth = 2.8;
   ctx.beginPath();
   pts.forEach((p, idx) => {
-    const x = pad + (p.t / maxT) * w;
-    const y = pad + h * (1 - p.wpm / maxWpm);
+    const x = toX(p.t), y = toY(p.wpm);
     if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
   ctx.stroke();
 
-  ctx.fillStyle = "#1D4ED8";
-  pts.forEach(p => {
-    const x = pad + (p.t / maxT) * w;
-    const y = pad + h * (1 - p.wpm / maxT * maxT / maxWpm);
-    ctx.beginPath(); ctx.arc(x, pad + h * (1 - p.wpm / maxWpm), 4, 0, Math.PI * 2); ctx.fill();
+  // Points
+  pts.forEach((p, idx) => {
+    const x = toX(p.t), y = toY(p.wpm);
+    const isHov = idx === hoverIdx;
+    ctx.fillStyle = isHov ? "#EF4444" : "#1D4ED8";
+    ctx.beginPath(); ctx.arc(x, y, isHov ? 6 : 4, 0, Math.PI * 2); ctx.fill();
+    if (isHov || pts.length <= 14) {
+      ctx.fillStyle = isHov ? "#B91C1C" : "#1E293B";
+      ctx.font = isHov ? "bold 11px sans-serif" : "10px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(Math.round(p.wpm), x, y - 9);
+    }
   });
-
-  ctx.fillStyle = "#475569"; ctx.font = "11px sans-serif";
-  ctx.fillText("160 WPM", 4, y160 + 4);
-  ctx.fillText("120 WPM", 4, y120 + 4);
-  ctx.fillText("0s", pad, c.height - 10);
-  ctx.fillText(maxT + "s", c.width - pad - 18, c.height - 10);
 }
+
+document.getElementById("wpmCanvas").addEventListener("mousemove", e => {
+  if (!lastChartPts.length) return;
+  const c = e.target;
+  const rect = c.getBoundingClientRect();
+  const mx = (e.clientX - rect.left) * (c.width / rect.width);
+  const padL = 52, padR = 20, w = c.width - padL - padR;
+  const maxT = Math.max(lastChartPts[lastChartPts.length - 1].t, 1);
+  const hoverT = ((mx - padL) / w) * maxT;
+  let bestIdx = -1, bestDist = Infinity;
+  lastChartPts.forEach((p, i) => {
+    const dist = Math.abs(p.t - hoverT);
+    if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+  });
+  if (bestIdx >= 0) {
+    const p = lastChartPts[bestIdx];
+    document.getElementById("wpmHover").textContent = `Time: ${p.t}s  |  Speed: ${p.wpm} WPM`;
+    drawChart(lastChartPts, bestIdx);
+  }
+});
 </script>
 </body>
 </html>
