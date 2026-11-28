@@ -14,6 +14,8 @@ Open: http://127.0.0.1:8765
 import json
 import os
 import re
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 import subprocess
 import sys
 import tempfile
