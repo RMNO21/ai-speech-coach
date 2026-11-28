@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
-import speech_recognition as sr
+import speech_recognition as sr_lib
 from faster_whisper import WhisperModel
 
 BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -172,7 +172,7 @@ def get_speech_segments(y: np.ndarray, sr: int, min_silence_s: float = 0.40, max
 
 def transcribe_google(wav_path: Path, y: np.ndarray, sr: int, language: str, duration: float):
     """Use Google Speech Recognition (fa-IR / en-US) per natural speech phrase for accurate WPM."""
-    recognizer = sr.Recognizer()
+    recognizer = sr_lib.Recognizer()
     lang_code = "en-US" if language == "en" else "fa-IR"
     segs = get_speech_segments(y, sr)
     if not segs:
@@ -187,10 +187,10 @@ def transcribe_google(wav_path: Path, y: np.ndarray, sr: int, language: str, dur
         pad_e = min(duration, e_t + 0.1)
         seg_y = y[int(pad_s * sr) : int(pad_e * sr)]
         pcm = (np.clip(seg_y, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-        audio_data = sr.AudioData(pcm, sr, 2)
+        audio_data = sr_lib.AudioData(pcm, sr, 2)
         try:
             text = recognizer.recognize_google(audio_data, language=lang_code)
-        except sr.UnknownValueError:
+        except sr_lib.UnknownValueError:
             text = ""
         tokens = [t for t in text.strip().split() if t]
         if tokens:
